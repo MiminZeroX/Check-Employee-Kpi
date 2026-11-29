@@ -588,8 +588,8 @@ erDiagram
     decimal unit_price
     decimal discount_pct
     tinyint vat_exempt
+    tinyint return_stock
     decimal amount
-    int sort
   }
   sales_payments {
     bigint id PK

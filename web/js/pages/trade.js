@@ -1,5 +1,5 @@
 // ERP trade pages: sales documents, products / services, inventory (purchasing is added to this file too).
-import { get, post, put, del, qs, openHtml, session } from '../api.js';
+import { get, post, put, del, qs, openHtml, download, session } from '../api.js';
 import { esc, icon, table, toast, showError, modal, formModal, confirmBox, crudPage, fmtDate, today, opt } from '../ui.js';
 import { money } from './erp.js';
 
@@ -7,13 +7,13 @@ const tabs = (items, active) => `<div class="tabs">${items.map(([k, l]) => `<but
 const num = (v) => Number(v || 0);
 const qtyFmt = (n) => Number(n || 0).toLocaleString('th-TH', { maximumFractionDigits: 3 });
 
-export const DOC_LABEL = { quotation: 'ใบเสนอราคา', invoice: 'ใบแจ้งหนี้ / ใบกำกับภาษี', receipt: 'ใบเสร็จรับเงิน' };
+export const DOC_LABEL = { quotation: 'ใบเสนอราคา', invoice: 'ใบแจ้งหนี้ / ใบกำกับภาษี', receipt: 'ใบเสร็จรับเงิน', credit_note: 'ใบลดหนี้', debit_note: 'ใบเพิ่มหนี้' };
 const STATUS = {
   open: '<span class="badge">เปิด</span>', accepted: '<span class="badge info">ลูกค้าตอบรับ</span>', rejected: '<span class="badge warn">ปฏิเสธ</span>',
   converted: '<span class="badge ok">ออกใบแจ้งหนี้แล้ว</span>', draft: '<span class="badge">ฉบับร่าง</span>', issued: '<span class="badge info">รอชำระ</span>',
   partial: '<span class="badge warn">ชำระบางส่วน</span>', paid: '<span class="badge ok">ชำระครบ</span>', void: '<span class="badge danger">ยกเลิก</span>',
 };
-const badge = (type, status) => (type === 'receipt' && status === 'issued' ? '<span class="badge ok">ออกแล้ว</span>' : STATUS[status]);
+const badge = (type, status) => (['receipt', 'credit_note', 'debit_note'].includes(type) && status === 'issued' ? '<span class="badge ok">ออกแล้ว</span>' : STATUS[status]);
 const VAT_MODES = [{ value: 'exclusive', label: 'ราคาไม่รวม VAT (บวก 7%)' }, { value: 'inclusive', label: 'ราคารวม VAT แล้ว' }, { value: 'none', label: 'ไม่มี VAT' }];
 const PAY_METHODS = [{ value: 'transfer', label: 'โอนเงิน' }, { value: 'cash', label: 'เงินสด' }, { value: 'cheque', label: 'เช็ค' }, { value: 'card', label: 'บัตร' }];
 
@@ -79,9 +79,10 @@ export function lineEditor(container, lines, products, { priceKey = 'sale_price'
 export async function sales(el) {
   const canManage = session.can('sales.manage');
   el.innerHTML = `<div class="page-head"><div><h1>ขายและออกเอกสาร</h1><p>ใบเสนอราคา → ใบแจ้งหนี้ / ใบกำกับภาษี → รับชำระและใบเสร็จ · VAT · หัก ณ ที่จ่าย · ตัดสต็อกและลงบัญชีอัตโนมัติ</p></div><span class="spacer"></span>
+      ${session.can('sales.manage', 'accounting.view') ? `<button class="btn" data-etaxzip title="ไฟล์ XML ตามมาตรฐาน ETDA สำหรับส่งผู้ให้บริการ e-Tax">${icon('download')} e-Tax รายเดือน</button>` : ''}
       ${canManage ? `<button class="btn" data-new="invoice">${icon('plus')} ใบแจ้งหนี้</button><button class="btn primary" data-new="quotation">${icon('plus')} ใบเสนอราคา</button>` : ''}</div>
     <div class="grid g-4" style="margin-bottom:16px" data-stats></div>
-    ${tabs([['quotation', 'ใบเสนอราคา'], ['invoice', 'ใบแจ้งหนี้ / ใบกำกับภาษี'], ['receipt', 'ใบเสร็จรับเงิน']], 'invoice')}
+    ${tabs([['quotation', 'ใบเสนอราคา'], ['invoice', 'ใบแจ้งหนี้ / ใบกำกับภาษี'], ['receipt', 'ใบเสร็จรับเงิน'], ['credit_note', 'ใบลดหนี้'], ['debit_note', 'ใบเพิ่มหนี้']], 'invoice')}
     <div class="panel" data-list></div>`;
   let type = 'invoice';
   const load = async () => {
@@ -94,9 +95,9 @@ export async function sales(el) {
     el.querySelector('[data-list]').innerHTML = table([
       { label: 'เลขที่', render: (r) => esc(r.doc_no || '(ร่าง)') }, { label: 'วันที่', render: (r) => fmtDate(r.doc_date) },
       { key: 'customer_name', label: 'ลูกค้า' },
-      ...(type === 'receipt' ? [{ label: 'อ้างอิง', render: (r) => esc(r.reference_no || '') }] : [{ label: type === 'quotation' ? 'ยืนราคาถึง' : 'ครบกำหนด', hideSm: true, render: (r) => fmtDate(r.due_date) }]),
+      ...(['receipt', 'credit_note', 'debit_note'].includes(type) ? [{ label: 'อ้างอิง', render: (r) => esc(r.reference_no || '') }] : [{ label: type === 'quotation' ? 'ยืนราคาถึง' : 'ครบกำหนด', hideSm: true, render: (r) => fmtDate(r.due_date) }]),
       { label: 'ยอดรวม', align: 'r', render: (r) => money(r.total) },
-      ...(type === 'invoice' ? [{ label: 'ค้างชำระ', align: 'r', render: (r) => (['issued', 'partial'].includes(r.status) ? `<b>${money(r.total - r.paid_amount)}</b>` : '-') }] : []),
+      ...(type === 'invoice' ? [{ label: 'ค้างชำระ', align: 'r', render: (r) => (['issued', 'partial'].includes(r.status) ? `<b>${money(r.total + r.adjustments - r.paid_amount)}</b>` : '-') }] : []),
       { label: 'สถานะ', render: (r) => badge(r.doc_type, r.status) + (type === 'invoice' && ['issued', 'partial'].includes(r.status) && r.due_date < today() ? ' <span class="badge danger">เกินกำหนด</span>' : '') },
     ], rows, { empty: 'ยังไม่มีเอกสาร', actions: (r) => `<button class="btn sm" data-open="${r.id}">เปิด</button>` });
   };
@@ -108,6 +109,17 @@ export async function sales(el) {
   el.addEventListener('click', (e) => {
     const o = e.target.closest('[data-open]'); if (o) { docDetail(o.dataset.open, load).catch(showError); return; }
     const n = e.target.closest('[data-new]'); if (n) docEditor({ doc_type: n.dataset.new }, load).catch(showError);
+    if (e.target.closest('[data-etaxzip]')) {
+      const d = new Date();
+      formModal({
+        title: 'ส่งออก e-Tax Invoice รายเดือน',
+        intro: '<p class="small muted" style="margin-top:0">ไฟล์ ZIP ของ XML ตามมาตรฐาน ETDA (ขมธอ.3-2560) ทุกใบกำกับภาษี ใบเสร็จ ใบลดหนี้ ใบเพิ่มหนี้ของเดือน สำหรับส่งผู้ให้บริการ e-Tax ลงลายมือชื่ออิเล็กทรอนิกส์และนำส่งกรมสรรพากร</p>',
+        fields: [{ key: 'year', label: 'ปี (ค.ศ.)', type: 'number', required: true, default: d.getFullYear() },
+          { key: 'month', label: 'เดือน', type: 'select', numeric: true, required: true, default: d.getMonth() + 1, options: ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'].map((l, i) => ({ value: i + 1, label: l })) }],
+        submitLabel: 'ดาวน์โหลด',
+        onSubmit: async (v) => { await download(`/sales/etax.zip${qs(v)}`, 'etax.zip'); },
+      });
+    }
   });
   await load();
 }
@@ -166,11 +178,16 @@ async function docDetail(id, after) {
     if (d.doc_type === 'quotation' && d.status !== 'converted') acts.push(btn('delete', 'ลบ', 'danger'));
     if (d.doc_type === 'invoice' && d.status === 'draft') acts.push(btn('delete', 'ลบ', 'danger'), btn('edit', 'แก้ไข'), btn('issue', 'ออกใบกำกับภาษี + ลงบัญชี', 'primary'));
     if (d.doc_type === 'invoice' && d.status === 'issued') acts.push(btn('void', 'ยกเลิกเอกสาร', 'danger'));
+    if (d.doc_type === 'invoice' && ['issued', 'partial', 'paid'].includes(d.status)) acts.push(btn('credit', 'ออกใบลดหนี้'), btn('debit', 'ออกใบเพิ่มหนี้'));
     if (d.doc_type === 'invoice' && ['issued', 'partial'].includes(d.status)) acts.push(btn('pay', 'รับชำระเงิน', 'primary'));
+    if (['credit_note', 'debit_note'].includes(d.doc_type) && d.status === 'issued') acts.push(btn('void', 'ยกเลิกเอกสาร', 'danger'));
   }
+  const etax = d.doc_no && d.status !== 'void' && (['receipt', 'credit_note', 'debit_note'].includes(d.doc_type) || (d.doc_type === 'invoice' && d.vat_mode !== 'none'));
+  if (etax) acts.unshift(btn('etax', `${icon('download')} e-Tax XML`));
   const m = modal({
     title: `${DOC_LABEL[d.doc_type]} ${d.doc_no || '(ฉบับร่าง)'}`, wide: true,
     body: `<div class="row wrap" style="margin-bottom:10px">${badge(d.doc_type, d.status)} <span class="small muted">${esc(d.customer_name)} ${d.customer_tax_id ? `· เลขผู้เสียภาษี ${esc(d.customer_tax_id)}` : ''} · วันที่ ${fmtDate(d.doc_date)}${d.due_date ? ` · ครบกำหนด ${fmtDate(d.due_date)}` : ''}${d.reference_no ? ` · อ้างอิง ${esc(d.reference_no)}` : ''}</span></div>
+      ${['credit_note', 'debit_note'].includes(d.doc_type) ? `<p class="notice">เหตุผล: ${esc(d.reason || '')} · มูลค่าเดิม ${money(d.ref_original)} → มูลค่าที่ถูกต้อง ${money(d.ref_corrected)}</p>` : ''}
       ${d.doc_type === 'receipt' ? `<p>รับชำระ ${money(d.paid_amount)} บาท ${d.wht_amount ? `+ ภาษีหัก ณ ที่จ่าย ${money(d.wht_amount)}` : ''}</p>` : table([
         { key: 'description', label: 'รายการ' }, { label: 'จำนวน', align: 'r', render: (l) => `${qtyFmt(l.qty)} ${esc(l.unit || '')}` },
         { label: 'ราคา/หน่วย', align: 'r', render: (l) => money(l.unit_price) }, { label: 'ส่วนลด', align: 'r', render: (l) => (num(l.discount_pct) ? `${l.discount_pct}%` : '') },
@@ -180,7 +197,7 @@ async function docDetail(id, after) {
         ${d.doc_type !== 'receipt' ? `<tr><td>รวมเงิน</td><td class="r">${money(d.subtotal)}</td></tr>${d.discount ? `<tr><td>ส่วนลด</td><td class="r">${money(d.discount)}</td></tr>` : ''}
         ${d.vat_mode !== 'none' ? `<tr><td>VAT ${d.vat_rate}%</td><td class="r">${money(d.vat_amount)}</td></tr>` : ''}` : ''}
         <tr><td><b>รวมทั้งสิ้น</b></td><td class="r"><b>${money(d.total)}</b></td></tr>
-        ${d.doc_type === 'invoice' && d.status !== 'draft' ? `<tr><td>ชำระแล้ว</td><td class="r">${money(d.paid_amount)}</td></tr><tr><td><b>คงค้าง</b></td><td class="r"><b>${money(d.total - d.paid_amount)}</b></td></tr>` : ''}</table></div>
+        ${d.doc_type === 'invoice' && d.status !== 'draft' ? `<tr><td>ชำระแล้ว</td><td class="r">${money(d.paid_amount)}</td></tr>${d.adjustments ? `<tr><td>ใบลด / เพิ่มหนี้</td><td class="r">${money(d.adjustments)}</td></tr>` : ''}<tr><td><b>คงค้าง</b></td><td class="r"><b>${money(d.total + d.adjustments - d.paid_amount)}</b></td></tr>` : ''}</table></div>
       ${x.payments.length ? `<h3>การรับชำระ</h3>${table([
         { label: 'วันที่', render: (p) => fmtDate(p.pay_date) }, { label: 'ใบเสร็จ', render: (p) => esc(p.receipt_no || '') }, { key: 'account_name', label: 'เข้าบัญชี' },
         { label: 'รับเงิน', align: 'r', render: (p) => money(p.amount) }, { label: 'หัก ณ ที่จ่าย', align: 'r', render: (p) => money(p.wht_amount) },
@@ -199,6 +216,8 @@ async function docDetail(id, after) {
     const a = b.dataset.act;
     try {
       if (a === 'print') return void openHtml(`/sales/docs/${id}/print`).catch(showError);
+      if (a === 'etax') return void download(`/sales/docs/${id}/etax.xml`, `${d.doc_no}.xml`).catch(showError);
+      if (a === 'credit' || a === 'debit') { m.close(); return void noteEditor(x, a, after); }
       if (a === 'edit') { m.close(); return void docEditor(x, after); }
       if (a === 'convert') { const r = await post(`/sales/docs/${id}/convert`); done('สร้างใบแจ้งหนี้ฉบับร่างแล้ว'); return void docDetail(r.id, after); }
       if (a === 'accept' || a === 'reject' || a === 'reopen') { await post(`/sales/docs/${id}/status`, { status: { accept: 'accepted', reject: 'rejected', reopen: 'open' }[a] }); return void done('บันทึกแล้ว'); }
@@ -210,7 +229,7 @@ async function docDetail(id, after) {
       if (a === 'void') { if (!(await confirmBox('ยกเลิกใบกำกับภาษีนี้? เลขที่เอกสารจะถูกเก็บไว้พร้อมสถานะยกเลิก สต็อกและรายการบัญชีจะถูกกลับรายการ', 'ยกเลิกเอกสาร'))) return; await post(`/sales/docs/${id}/void`); return void done('ยกเลิกแล้ว'); }
       if (a === 'pay') {
         const accs = (await get('/accounting/accounts')).filter((ac) => ac.type === 'asset' && ac.is_active && /^11/.test(ac.code));
-        const left = Math.round((d.total - d.paid_amount) * 100) / 100;
+        const left = Math.round((d.total + d.adjustments - d.paid_amount) * 100) / 100;
         const wht = Math.round(Math.min(d.wht_amount, left) * 100) / 100;
         formModal({
           title: `รับชำระ ${d.doc_no} (คงค้าง ${money(left)})`,
@@ -547,4 +566,56 @@ async function billDetail(id, after) {
       });
     } catch (e) { showError(e); }
   }));
+}
+
+/** Credit note: invoice lines with the quantity / price to reduce (and optional return to stock); debit note: free lines. */
+async function noteEditor(inv, kind, after) {
+  const d = inv.doc;
+  const credit = kind === 'credit';
+  const products = await get('/products');
+  const lines = credit ? inv.lines.map((l) => ({ product_id: l.product_id, description: l.description, unit: l.unit, sold: l.qty, qty: 0, unit_price: l.unit_price, discount_pct: l.discount_pct, vat_exempt: l.vat_exempt, return_stock: false }))
+    : [{ qty: 1, unit_price: 0, discount_pct: 0 }];
+  const m = modal({
+    title: `${credit ? 'ใบลดหนี้' : 'ใบเพิ่มหนี้'} อ้างอิง ${d.doc_no}`, wide: true,
+    body: `<form data-f><div class="form-grid"><div class="field full"><label for="n-reason">เหตุผล * (แสดงในเอกสาร)</label>
+        <input class="input" id="n-reason" name="reason" required placeholder="${credit ? 'เช่น ลูกค้าคืนสินค้าชำรุด / ลดราคาเนื่องจากสินค้าไม่ตรงตามสั่ง' : 'เช่น ค่าขนส่งที่ยังไม่ได้เรียกเก็บ / ราคาต่ำกว่าที่ตกลง'}"></div>
+        <div class="field"><label for="n-date">วันที่</label><input class="input" type="date" id="n-date" name="doc_date" value="${today()}" min="${esc(d.doc_date)}"></div></div>
+      ${credit ? `<p class="small muted">ใส่จำนวนที่ลด (คืนสินค้า) หรือแก้ราคาต่อหน่วยเป็น "ส่วนที่ลด" ของแต่ละรายการ · ติ๊กรับคืนเข้าคลังเมื่อได้รับสินค้าคืนจริง</p>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th>รายการ</th><th class="r">ขายไป</th><th class="r">จำนวนที่ลด</th><th class="r">ราคา/หน่วย</th><th>รับคืนเข้าคลัง</th><th class="r">จำนวนเงิน</th></tr></thead><tbody>
+        ${lines.map((l, n) => `<tr data-n="${n}"><td>${esc(l.description)}</td><td class="r">${qtyFmt(l.sold)}</td>
+          <td><input class="input r" type="number" step="0.001" min="0" max="${l.sold}" data-k="qty" value="0" style="width:90px"></td>
+          <td><input class="input r" type="number" step="0.01" min="0" data-k="unit_price" value="${esc(l.unit_price)}" style="width:110px"></td>
+          <td class="c">${l.product_id ? '<input type="checkbox" data-k="return_stock">' : ''}</td><td class="r" data-amt>0.00</td></tr>`).join('')}</tbody></table></div>` : '<div data-lines></div>'}
+      <p class="r" data-sum></p></form>`,
+    foot: `<button class="btn" data-close>ยกเลิก</button><button class="btn primary" data-save>ออก${credit ? 'ใบลดหนี้' : 'ใบเพิ่มหนี้'} + ลงบัญชี</button>`,
+  });
+  const sum = () => {
+    const use = lines.filter((l) => num(l.qty) > 0);
+    const t = calcTotals(use, 0, d.vat_mode, num(d.vat_rate) || 7);
+    m.body.querySelector('[data-sum]').innerHTML = `มูลค่า${credit ? 'ที่ลด' : 'ที่เพิ่ม'} ${money(t.total - t.vat)} · VAT ${money(t.vat)} · <b>รวม ${money(t.total)}</b>`;
+  };
+  let read = null;
+  if (credit) {
+    m.body.querySelector('tbody').addEventListener('input', (e) => {
+      const tr = e.target.closest('tr[data-n]'); const k = e.target.dataset.k; if (!tr || !k) return;
+      const l = lines[tr.dataset.n];
+      l[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+      tr.querySelector('[data-amt]').textContent = money(num(l.qty) * num(l.unit_price) * (100 - num(l.discount_pct)) / 100);
+      sum();
+    });
+  } else {
+    read = lineEditor(m.body.querySelector('[data-lines]'), lines, products, { onChange: sum });
+  }
+  sum();
+  m.el.querySelector('[data-save]').addEventListener('click', async () => {
+    const f = m.body.querySelector('[data-f]');
+    if (!f.reportValidity()) return;
+    const ls = credit ? lines.filter((l) => num(l.qty) > 0).map((l) => ({ product_id: l.product_id, description: l.description, qty: num(l.qty), unit: l.unit,
+      unit_price: num(l.unit_price), discount_pct: num(l.discount_pct), vat_exempt: !!l.vat_exempt, return_stock: !!l.return_stock })) : read();
+    if (!ls.length) { toast('ใส่จำนวนอย่างน้อย 1 รายการ', 'warn'); return; }
+    try {
+      const r = await post(`/sales/docs/${d.id}/notes`, { kind, reason: f.reason.value, doc_date: f.doc_date.value || null, lines: ls });
+      toast(`ออก ${r.doc_no} แล้ว`); m.close(); after?.(); docDetail(r.id, after);
+    } catch (e) { showError(e); }
+  });
 }

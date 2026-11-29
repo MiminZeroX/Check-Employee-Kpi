@@ -592,6 +592,7 @@ export async function accounting(el) {
     const fields = [
       { key: 'company_tax_id', label: 'เลขประจำตัวผู้เสียภาษีของกิจการ (13 หลัก)' },
       { key: 'company_branch', label: 'สาขา (เช่น สำนักงานใหญ่ / สาขาที่ 00001)' },
+      { key: 'company_email', label: 'อีเมลกิจการ (แสดงใน e-Tax Invoice)', type: 'email' },
       { key: 'company_address', label: 'ที่อยู่ (แสดงบนเอกสาร)', type: 'textarea' },
       { key: 'accounting_lock_date', label: 'ปิดงวดบัญชีถึงวันที่', type: 'date', help: 'ห้ามบันทึก / แก้ไข / ยกเลิกรายการที่ลงวันที่ถึงวันนี้ (ว่าง = ไม่ปิด)' },
     ];
@@ -608,7 +609,7 @@ export async function accounting(el) {
 
 export const SOURCES = {
   manual: 'บันทึกเอง', payroll: 'เงินเดือน', expense_claim: 'ใบเบิก (อนุมัติ)', expense_payment: 'จ่ายใบเบิก', sales_invoice: 'ขาย / ใบแจ้งหนี้',
-  sales_payment: 'รับชำระ', purchase_receipt: 'รับสินค้า / ตั้งหนี้', purchase_payment: 'จ่ายเจ้าหนี้', stock_adjust: 'ปรับปรุงสต็อก',
+  sales_payment: 'รับชำระ', sales_credit_note: 'ใบลดหนี้', sales_debit_note: 'ใบเพิ่มหนี้', purchase_receipt: 'รับสินค้า / ตั้งหนี้', purchase_payment: 'จ่ายเจ้าหนี้', stock_adjust: 'ปรับปรุงสต็อก',
   depreciation: 'ค่าเสื่อมราคา', asset_disposal: 'จำหน่ายทรัพย์สิน', asset_purchase: 'ซื้อทรัพย์สิน',
 };
 

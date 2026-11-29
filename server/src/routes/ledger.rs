@@ -182,7 +182,7 @@ async fn aging(State(st): State<AppState>, u: AuthUser, Path(kind): Path<String>
         "ar" => {
             u.need_any(&["accounting.view", "accounting.manage", "sales.view", "sales.manage"])?;
             sqlx::query_as(
-                "SELECT id, COALESCE(doc_no, ''), customer_id, customer_name, doc_date, due_date, total - paid_amount
+                "SELECT id, COALESCE(doc_no, ''), customer_id, customer_name, doc_date, due_date, total + adjustments - paid_amount
                    FROM sales_docs WHERE doc_type = 'invoice' AND status IN ('issued', 'partial') AND doc_date <= ? ORDER BY customer_name, due_date",
             )
             .bind(as_of)
@@ -265,10 +265,14 @@ type TaxRow = (NaiveDate, String, String, Option<String>, Option<String>, Decima
 async fn vat_lists(st: &AppState, from: NaiveDate, to: NaiveDate) -> AppResult<(Vec<TaxRow>, Vec<TaxRow>)> {
     // output tax: issued tax invoices of the month (void ones stay in the list at zero, as the law requires the number to be accounted for)
     let output: Vec<TaxRow> = sqlx::query_as(
-        "SELECT doc_date, COALESCE(doc_no, ''), CASE WHEN status = 'void' THEN CONCAT(customer_name, ' (ยกเลิก)') ELSE customer_name END,
+        "SELECT doc_date, COALESCE(doc_no, ''),
+                CONCAT(CASE doc_type WHEN 'credit_note' THEN 'ใบลดหนี้: ' WHEN 'debit_note' THEN 'ใบเพิ่มหนี้: ' ELSE '' END, customer_name,
+                       CASE WHEN status = 'void' THEN ' (ยกเลิก)' ELSE '' END),
                 customer_tax_id, customer_branch,
-                CASE WHEN status = 'void' THEN 0 ELSE vat_base END, CASE WHEN status = 'void' THEN 0 ELSE vat_amount END
-           FROM sales_docs WHERE doc_type = 'invoice' AND doc_no IS NOT NULL AND vat_mode <> 'none' AND doc_date BETWEEN ? AND ?
+                CASE WHEN status = 'void' THEN 0 WHEN doc_type = 'credit_note' THEN -vat_base ELSE vat_base END,
+                CASE WHEN status = 'void' THEN 0 WHEN doc_type = 'credit_note' THEN -vat_amount ELSE vat_amount END
+           FROM sales_docs WHERE doc_type IN ('invoice', 'credit_note', 'debit_note') AND doc_no IS NOT NULL AND vat_mode <> 'none'
+            AND doc_date BETWEEN ? AND ?
           ORDER BY doc_date, doc_no",
     )
     .bind(from)

@@ -3,6 +3,7 @@ pub mod activity;
 pub mod assets;
 pub mod business;
 pub mod documents;
+pub mod etax;
 pub mod expenses;
 pub mod integrations;
 pub mod attendance;
@@ -13,6 +14,7 @@ pub mod hr;
 pub mod inventory;
 pub mod ingest;
 pub mod kpi;
+pub mod notes;
 pub mod ledger;
 pub mod org;
 pub mod payroll;
@@ -80,6 +82,8 @@ pub fn router(state: AppState) -> Router {
         .merge(expenses::routes())
         .merge(inventory::routes())
         .merge(sales::routes())
+        .merge(notes::routes())
+        .merge(etax::routes())
         .merge(purchasing::routes())
         .merge(ledger::routes())
         .merge(assets::routes())

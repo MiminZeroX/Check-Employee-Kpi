@@ -83,7 +83,7 @@ pip install -r requirements.txt && sh download_models.sh && SERVER_URL=... DEVIC
 python3 -m unittest -v test_tracker test_stability
 cd ../server && cargo test
 # ทดสอบ end-to-end ทุกโมดูล (server ต้องรันอยู่และมีข้อมูลจาก seed_demo.py)
-python3 tests/api_test.py          # หรือ --only hr,crm,vms,security,reports,payroll,sales,purchasing,ledger
+python3 tests/api_test.py          # หรือ --only hr,crm,vms,security,reports,payroll,sales,purchasing,ledger,notes
 # ชุดทดสอบ SSO ใช้ผู้ให้บริการจำลอง: เริ่ม server ด้วย OIDC_ISSUER=http://127.0.0.1:8099
 #   OIDC_CLIENT_ID=smartoffice-test OIDC_REDIRECT_URL=http://localhost:8080/api/auth/oidc/callback RATE_LIMIT_RPS=200
 ```

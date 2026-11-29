@@ -146,16 +146,20 @@ pub struct DocRow {
     pub wht_rate: Decimal,
     pub wht_amount: Decimal,
     pub paid_amount: Decimal,
+    pub adjustments: Decimal,
+    pub ref_original: Option<Decimal>,
+    pub ref_corrected: Option<Decimal>,
     pub status: String,
     pub note: Option<String>,
+    pub reason: Option<String>,
     pub journal_entry_id: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 
-const DOC_SELECT: &str = "SELECT d.id, d.doc_type, d.doc_no, d.doc_date, d.due_date, d.customer_id, d.customer_name, d.customer_tax_id,
+pub const DOC_SELECT: &str = "SELECT d.id, d.doc_type, d.doc_no, d.doc_date, d.due_date, d.customer_id, d.customer_name, d.customer_tax_id,
     d.customer_branch, d.customer_address, d.reference_id, r.doc_no AS reference_no, d.deal_id, d.salesperson_employee_id, d.warehouse_id,
     d.vat_mode, d.vat_rate, d.subtotal, d.discount, d.vat_base, d.exempt_amount, d.vat_amount, d.total, d.wht_rate, d.wht_amount,
-    d.paid_amount, d.status, d.note, d.journal_entry_id, d.created_at
+    d.paid_amount, d.adjustments, d.ref_original, d.ref_corrected, d.status, d.note, d.reason, d.journal_entry_id, d.created_at
     FROM sales_docs d LEFT JOIN sales_docs r ON r.id = d.reference_id";
 
 #[derive(Deserialize)]
@@ -212,12 +216,13 @@ pub struct LineRow {
     pub unit_price: Decimal,
     pub discount_pct: Decimal,
     pub vat_exempt: bool,
+    pub return_stock: bool,
     pub amount: Decimal,
 }
 
-async fn lines(db: impl sqlx::MySqlExecutor<'_>, id: i64) -> AppResult<Vec<LineRow>> {
+pub async fn lines(db: impl sqlx::MySqlExecutor<'_>, id: i64) -> AppResult<Vec<LineRow>> {
     Ok(sqlx::query_as(
-        "SELECT l.id, l.product_id, p.sku, l.description, l.qty, l.unit, l.unit_price, l.discount_pct, l.vat_exempt, l.amount
+        "SELECT l.id, l.product_id, p.sku, l.description, l.qty, l.unit, l.unit_price, l.discount_pct, l.vat_exempt, l.return_stock, l.amount
            FROM sales_doc_lines l LEFT JOIN products p ON p.id = l.product_id WHERE l.doc_id = ? ORDER BY l.sort, l.id",
     )
     .bind(id)
@@ -225,7 +230,7 @@ async fn lines(db: impl sqlx::MySqlExecutor<'_>, id: i64) -> AppResult<Vec<LineR
     .await?)
 }
 
-async fn load(db: impl sqlx::MySqlExecutor<'_>, id: i64) -> AppResult<DocRow> {
+pub async fn load(db: impl sqlx::MySqlExecutor<'_>, id: i64) -> AppResult<DocRow> {
     sqlx::query_as(&format!("{DOC_SELECT} WHERE d.id = ?")).bind(id).fetch_optional(db).await?.ok_or(AppError::NotFound)
 }
 
@@ -627,8 +632,9 @@ struct PaymentReq {
     reference: Option<String>,
 }
 
-fn outstanding(d: &DocRow) -> Decimal {
-    d.total - d.paid_amount
+/// What the customer still owes on an invoice: total + debit notes - credit notes - payments.
+pub fn outstanding(d: &DocRow) -> Decimal {
+    d.total + d.adjustments - d.paid_amount
 }
 
 /// Records money received (plus tax withheld by the customer) and issues a receipt.
@@ -722,13 +728,13 @@ async fn add_payment(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64
     Ok(Json(json!({ "ok": true, "receipt_id": receipt, "receipt_no": rc_no })))
 }
 
-async fn refresh_paid(tx: &mut Tx<'_>, invoice: i64) -> AppResult<()> {
+pub async fn refresh_paid(tx: &mut Tx<'_>, invoice: i64) -> AppResult<()> {
     sqlx::query(
         "UPDATE sales_docs d SET paid_amount = (SELECT COALESCE(SUM(amount + wht_amount), 0) FROM sales_payments p WHERE p.invoice_id = d.id AND p.status = 'active'),
-            status = CASE WHEN (SELECT COALESCE(SUM(amount + wht_amount), 0) FROM sales_payments p WHERE p.invoice_id = d.id AND p.status = 'active') >= d.total THEN 'paid'
+            status = CASE WHEN (SELECT COALESCE(SUM(amount + wht_amount), 0) FROM sales_payments p WHERE p.invoice_id = d.id AND p.status = 'active') >= d.total + d.adjustments THEN 'paid'
                           WHEN (SELECT COUNT(*) FROM sales_payments p WHERE p.invoice_id = d.id AND p.status = 'active') > 0 THEN 'partial'
                           ELSE 'issued' END
-          WHERE d.id = ?",
+          WHERE d.id = ? AND d.status <> 'void'",
     )
     .bind(invoice)
     .execute(&mut **tx)
@@ -764,8 +770,19 @@ async fn void_invoice(State(st): State<AppState>, u: AuthUser, Path(id): Path<i6
     let today = local_today(st.cfg.tz_offset_min);
     let mut tx = st.db.begin().await?;
     let d: DocRow = sqlx::query_as(&format!("{DOC_SELECT} WHERE d.id = ? FOR UPDATE")).bind(id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
-    if d.doc_type != "invoice" || d.status != "issued" {
+    if ["credit_note", "debit_note"].contains(&d.doc_type.as_str()) {
+        drop(tx);
+        return super::notes::void_note(&st, &u, id).await;
+    }
+    if d.doc_type != "invoice" || !["issued", "paid"].contains(&d.status.as_str()) || d.paid_amount > Decimal::ZERO {
         return Err(bad("ยกเลิกได้เฉพาะใบแจ้งหนี้ที่ออกแล้วและยังไม่มีการรับชำระ (ยกเลิกการรับชำระก่อน)"));
+    }
+    let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sales_docs WHERE reference_id = ? AND doc_type IN ('credit_note','debit_note') AND status = 'issued'")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if notes > 0 {
+        return Err(bad("ใบแจ้งหนี้นี้มีใบลดหนี้ / ใบเพิ่มหนี้ ยกเลิกใบเหล่านั้นก่อน"));
     }
     erp::void_entries(&mut tx, "sales_invoice", id).await?;
     reverse_moves(&mut tx, "sales_invoice", id, "sales_void", today, Some(u.id())).await?;
@@ -782,14 +799,16 @@ async fn summary(State(st): State<AppState>, u: AuthUser) -> AppResult<Json<Valu
     let today = local_today(st.cfg.tz_offset_min);
     let month_start = chrono::Datelike::with_day(&today, 1).unwrap_or(today);
     let (month_sales,): (Decimal,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(total - vat_amount), 0) FROM sales_docs WHERE doc_type = 'invoice' AND status IN ('issued','partial','paid') AND doc_date >= ?",
+        "SELECT COALESCE(SUM(CASE doc_type WHEN 'credit_note' THEN vat_amount - total ELSE total - vat_amount END), 0) FROM sales_docs
+          WHERE ((doc_type = 'invoice' AND status IN ('issued','partial','paid')) OR (doc_type IN ('credit_note','debit_note') AND status = 'issued'))
+            AND doc_date >= ?",
     )
     .bind(month_start)
     .fetch_one(&st.db)
     .await?;
     let (ar, overdue, overdue_n): (Decimal, Decimal, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(total - paid_amount), 0),
-                COALESCE(SUM(CASE WHEN due_date < ? THEN total - paid_amount END), 0),
+        "SELECT COALESCE(SUM(total + adjustments - paid_amount), 0),
+                COALESCE(SUM(CASE WHEN due_date < ? THEN total + adjustments - paid_amount END), 0),
                 CAST(COALESCE(SUM(due_date < ?), 0) AS SIGNED)
            FROM sales_docs WHERE doc_type = 'invoice' AND status IN ('issued','partial')",
     )
@@ -820,6 +839,8 @@ async fn print(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> 
     let (title, title_en) = match d.doc_type.as_str() {
         "quotation" => ("ใบเสนอราคา", "Quotation"),
         "receipt" => ("ใบเสร็จรับเงิน", "Receipt"),
+        "credit_note" => ("ใบลดหนี้ / ใบกำกับภาษี", "Credit Note"),
+        "debit_note" => ("ใบเพิ่มหนี้ / ใบกำกับภาษี", "Debit Note"),
         _ if vat_registered && d.vat_mode != "none" => ("ใบแจ้งหนี้ / ใบกำกับภาษี", "Invoice / Tax Invoice"),
         _ => ("ใบแจ้งหนี้", "Invoice"),
     };
@@ -882,6 +903,34 @@ async fn print(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> 
             ));
         }
     }
+    // credit / debit note: the details s.86/9 and 86/10 require
+    let is_note = ["credit_note", "debit_note"].contains(&d.doc_type.as_str());
+    let mut refline = d.reference_no.as_deref().map(|r| format!("<br>อ้างอิง {}", esc(r))).unwrap_or_default();
+    if is_note {
+        let orig = match d.reference_id {
+            Some(r) => Some(load(&st.db, r).await?),
+            None => None,
+        };
+        refline = format!(
+            "<br>อ้างอิงใบกำกับภาษีเลขที่ {} ลงวันที่ {}",
+            esc(orig.as_ref().and_then(|o| o.doc_no.as_deref()).unwrap_or("-")),
+            orig.as_ref().map(|o| th_date(o.doc_date)).unwrap_or_default()
+        );
+        let diff = d.total - d.vat_amount;
+        totals_rows = format!(
+            "<tr><td>มูลค่าสินค้า/บริการตามใบกำกับภาษีเดิม</td><td class=\"r\">{}</td></tr><tr><td>มูลค่าที่ถูกต้อง</td><td class=\"r\">{}</td></tr>\
+             <tr><td>ผลต่าง ({})</td><td class=\"r\">{}</td></tr><tr><td>ภาษีมูลค่าเพิ่ม {}%</td><td class=\"r\">{}</td></tr>\
+             <tr class=\"tot\"><td>รวม{}ทั้งสิ้น</td><td class=\"r big\">{}</td></tr>",
+            fmt_money(d.ref_original.unwrap_or_default()),
+            fmt_money(d.ref_corrected.unwrap_or_default()),
+            if d.doc_type == "credit_note" { "ลดลง" } else { "เพิ่มขึ้น" },
+            fmt_money(diff),
+            d.vat_rate.normalize(),
+            fmt_money(d.vat_amount),
+            if d.doc_type == "credit_note" { "ลดหนี้" } else { "เพิ่มหนี้" },
+            fmt_money(d.total)
+        );
+    }
     let head_cols = if d.doc_type == "receipt" {
         "<th style=\"width:40px\">ลำดับ</th><th>รายการ</th><th class=\"r\" style=\"width:140px\">จำนวนเงิน</th>"
     } else {
@@ -921,11 +970,11 @@ async fn print(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> 
             no = esc(d.doc_no.as_deref().unwrap_or("-")),
             date = th_date(d.doc_date),
             due = d.due_date.filter(|_| d.doc_type != "receipt").map(|x| format!("<br>{} {}", if d.doc_type == "quotation" { "ยืนราคาถึง" } else { "ครบกำหนดชำระ" }, th_date(x))).unwrap_or_default(),
-            refline = d.reference_no.as_deref().map(|r| format!("<br>อ้างอิง {}", esc(r))).unwrap_or_default(),
+            refline = refline,
             head_cols = head_cols,
             rows = body_rows,
             words = erp::baht_text(d.total),
-            note = esc(d.note.as_deref().unwrap_or("")),
+            note = if is_note { format!("เหตุผล: {}", esc(d.reason.as_deref().unwrap_or(""))) } else { esc(d.note.as_deref().unwrap_or("")) },
             terms = if d.doc_type == "quotation" { esc(&terms) } else { String::new() },
             tot = totals_rows,
             sign_left = if d.doc_type == "receipt" { "ผู้รับเงิน" } else if d.doc_type == "quotation" { "ผู้เสนอราคา" } else { "ผู้รับสินค้า / บริการ" },

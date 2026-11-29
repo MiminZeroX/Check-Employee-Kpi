@@ -1000,6 +1000,94 @@ def test_ledger(base, admin, hr, emp):
     check('balance sheet still balances after assets', bs['balanced'])
 
 
+# ---------------------------------------------------------------- ERP: credit / debit notes and e-Tax XML
+
+def test_notes(base, admin, hr, emp):
+    import io, zipfile, xml.etree.ElementTree as ET
+    stamp = int(time.time())
+    today = dt.date.today()
+    admin.put('/api/accounting/settings', {'company_tax_id': '0105560000001', 'company_branch': 'สำนักงานใหญ่',
+                                           'company_address': '99 ถนนสีลม เขตบางรัก กรุงเทพฯ 10500', 'company_email': 'tax@example.com'}, expect=200)
+    p = admin.post('/api/products', {'sku': f'TN-{stamp}', 'name': 'TEST จอภาพ', 'kind': 'product', 'unit': 'เครื่อง', 'sale_price': 4000,
+                                    'purchase_price': 2500, 'opening_qty': 10, 'opening_cost': 2500}, expect=200)
+    c = admin.post('/api/customers', {'name': f'TEST ลูกค้าลดหนี้ {stamp}', 'company': f'บริษัท ลดหนี้ {stamp} จำกัด', 'tax_id': '0105556000001',
+                                      'branch_code': '00001', 'address': '1 ถนนพระราม 4 กรุงเทพฯ 10330', 'email': 'buyer@example.com', 'status': 'active'}, expect=200)
+    inv = admin.post('/api/sales/docs', {'doc_type': 'invoice', 'customer_id': c['id'], 'lines': [
+        {'product_id': p['id'], 'description': 'จอภาพ', 'qty': 3, 'unit_price': 4000}]}, expect=200)
+    iss = admin.post(f"/api/sales/docs/{inv['id']}/issue", expect=200)
+
+    section('ERP: credit note (ใบลดหนี้)')
+    code, _ = admin.req('POST', f"/api/sales/docs/{inv['id']}/notes", {'kind': 'credit', 'reason': '', 'lines': [{'description': 'x', 'qty': 1, 'unit_price': 1}]})
+    check('reason is required', code == 400)
+    code, _ = admin.req('POST', f"/api/sales/docs/{inv['id']}/notes", {'kind': 'credit', 'reason': 'คืนสินค้า', 'lines': [
+        {'product_id': p['id'], 'description': 'จอภาพ', 'qty': 4, 'unit_price': 4000, 'return_stock': True}]})
+    check('cannot return more than sold', code == 400)
+    cn = admin.post(f"/api/sales/docs/{inv['id']}/notes", {'kind': 'credit', 'reason': 'ลูกค้าคืนสินค้าชำรุด 1 เครื่อง', 'lines': [
+        {'product_id': p['id'], 'description': 'จอภาพ (รับคืน)', 'qty': 1, 'unit_price': 4000, 'return_stock': True}]}, expect=200)
+    check('CN number, original 12,000 -> corrected 8,000, VAT 280', cn['doc_no'].startswith('CN') and abs(cn['original'] - 12000) < .001
+          and abs(cn['corrected'] - 8000) < .001 and abs(cn['vat'] - 280) < .001, cn)
+    by = {}
+    for l in admin.get(f"/api/accounting/journal/{cn['journal_entry_id']}")['lines']:
+        by[l['account_code']] = by.get(l['account_code'], 0) + l['debit'] - l['credit']
+    check('posting: returns 4,000 + output VAT 280 / AR 4,280; stock back 2,500 / COGS', abs(by['4150'] - 4000) < .001 and abs(by['2200'] - 280) < .001
+          and abs(by['1200'] + 4280) < .001 and abs(by['1300'] - 2500) < .001 and abs(by['5100'] + 2500) < .001, by)
+    check('stock back to 8', admin.get(f"/api/products/{p['id']}/stock")['product']['on_hand'] == 8)
+    d = admin.get(f"/api/sales/docs/{inv['id']}")['doc']
+    check('invoice owes 12,840 - 4,280 = 8,560', abs(d['total'] + d['adjustments'] - d['paid_amount'] - 8560) < .001, d)
+    _, _, html = raw_bytes(admin, f"/api/sales/docs/{cn['id']}/print")
+    html = html.decode()
+    check('credit note print: original invoice, values, reason', 'ใบลดหนี้' in html and iss['doc_no'] in html and '12,000.00' in html and '8,000.00' in html and 'ชำรุด' in html)
+
+    section('ERP: debit note (ใบเพิ่มหนี้) and payment')
+    dn = admin.post(f"/api/sales/docs/{inv['id']}/notes", {'kind': 'debit', 'reason': 'ค่าขนส่งที่ยังไม่ได้เรียกเก็บ', 'lines': [
+        {'description': 'ค่าขนส่ง', 'qty': 1, 'unit_price': 500}]}, expect=200)
+    check('DN number, 8,000 -> 8,500', dn['doc_no'].startswith('DN') and abs(dn['corrected'] - 8500) < .001)
+    code, _ = admin.req('POST', f"/api/sales/docs/{inv['id']}/payments", {'amount': 9200})
+    check('payment above the corrected balance refused', code == 400)
+    admin.post(f"/api/sales/docs/{inv['id']}/payments", {'amount': 9095}, expect=200)
+    check('invoice paid after notes (12,840 - 4,280 + 535)', admin.get(f"/api/sales/docs/{inv['id']}")['doc']['status'] == 'paid')
+    code, _ = admin.req('POST', f"/api/sales/docs/{inv['id']}/void")
+    check('invoice with payments / notes cannot be voided', code == 400)
+    vat = admin.get(f'/api/accounting/vat-report?year={today.year}&month={today.month}')
+    check('VAT report: notes listed, still equal to the ledger', any(r['doc_no'] == cn['doc_no'] and r['vat'] < 0 for r in vat['output'])
+          and abs(sum(r['vat'] for r in vat['output']) - vat['output_vat']) < .01)
+
+    section('ERP: e-Tax Invoice XML')
+    ns = {'ram': 'urn:etda:uncefact:data:standard:TaxInvoice_ReusableAggregateBusinessInformationEntity:2'}
+    code, ctype, data = raw_bytes(admin, f"/api/sales/docs/{inv['id']}/etax.xml")
+    root = ET.fromstring(data)
+    check('tax invoice XML (T02, ER3-2560)', code == 200 and root.tag.endswith('TaxInvoice_CrossIndustryInvoice')
+          and root.find('.//ram:TypeCode', ns).text == 'T02' and root.find('.//ram:GuidelineSpecifiedDocumentContextParameter/ram:ID', ns).text == 'ER3-2560')
+    ids = [e.text for e in root.iter('{%s}ID' % ns['ram']) if e.get('schemeID') == 'TXID']
+    check('seller and buyer tax id + branch (18 digits)', ids == ['010556000000100000', '010555600000100001'], ids)
+    check('totals match the invoice', root.find('.//ram:GrandTotalAmount', ns).text == '12840.00' and root.find('.//ram:TaxTotalAmount', ns).text == '840.00')
+    check('postcode and buyer e-mail', root.find('.//ram:BuyerTradeParty//ram:PostcodeCode', ns).text == '10330' and root.find('.//ram:BuyerTradeParty//ram:URIID', ns).text == 'buyer@example.com')
+    _, _, data = raw_bytes(admin, f"/api/sales/docs/{cn['id']}/etax.xml")
+    croot = ET.fromstring(data)
+    cns = {'ram': 'urn:etda:uncefact:data:standard:DebitCreditNote_ReusableAggregateBusinessInformationEntity:2'}
+    check('credit note XML (81) references the invoice', croot.tag.endswith('DebitCreditNote_CrossIndustryInvoice') and croot.find('.//ram:TypeCode', cns).text == '81'
+          and croot.find('.//ram:AdditionalReferencedDocument/ram:IssuerAssignedID', cns).text == iss['doc_no']
+          and croot.find('.//ram:OriginalInformationAmount', cns).text == '12000.00' and croot.find('.//ram:DifferenceInformationAmount', cns).text == '4000.00')
+    q = admin.post('/api/sales/docs', {'doc_type': 'quotation', 'customer_id': c['id'], 'lines': [{'description': 'x', 'qty': 1, 'unit_price': 1}]}, expect=200)
+    code, _, _ = raw_bytes(admin, f"/api/sales/docs/{q['id']}/etax.xml")
+    check('quotations are not e-Tax documents', code == 400)
+    code, ctype, data = raw_bytes(admin, f'/api/sales/etax.zip?year={today.year}&month={today.month}')
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = z.namelist()
+    check('monthly ZIP with every e-Tax document + index', code == 200 and f"{iss['doc_no']}.xml" in names and f"{cn['doc_no']}.xml" in names and 'index.csv' in names and z.testzip() is None)
+    check('every XML in the ZIP is well-formed', all(ET.fromstring(z.read(n)) is not None for n in names if n.endswith('.xml')))
+
+    section('ERP: voiding notes')
+    admin.post(f"/api/sales/docs/{dn['id']}/void", expect=200)
+    d = admin.get(f"/api/sales/docs/{inv['id']}")['doc']
+    check('voiding the debit note: invoice over-paid by 535 (customer credit)', abs(d['total'] + d['adjustments'] - d['paid_amount'] + 535) < .001)
+    admin.post(f"/api/sales/docs/{cn['id']}/void", expect=200)
+    check('voiding the credit note takes the returned goods out again (8 -> 7)', admin.get(f"/api/products/{p['id']}/stock")['product']['on_hand'] == 7)
+    tb = admin.get(f'/api/accounting/trial-balance?from={today.replace(day=1)}&to={today}')
+    check('trial balance still balances', abs(tb['totals']['closing_debit'] - tb['totals']['closing_credit']) < .01)
+    check('balance sheet balances', admin.get('/api/accounting/balance-sheet')['balanced'])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--url', default='http://localhost:8080')
@@ -1015,7 +1103,8 @@ def main():
              'payroll': lambda: test_payroll(a.url, admin, hr, emp),
              'sales': lambda: test_sales(a.url, admin, hr, emp),
              'purchasing': lambda: test_purchasing(a.url, admin, hr, emp),
-             'ledger': lambda: test_ledger(a.url, admin, hr, emp)}
+             'ledger': lambda: test_ledger(a.url, admin, hr, emp),
+             'notes': lambda: test_notes(a.url, admin, hr, emp)}
     for name, fn in tests.items():
         if a.only and name not in a.only.split(','):
             continue

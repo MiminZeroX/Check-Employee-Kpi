@@ -126,6 +126,8 @@ Base URL: `http://SERVER:8080/api` · JSON · ผู้ใช้ส่ง `Autho
 | POST | `/sales/docs/{id}/convert` · `/issue` · `/status` · `/void` | ใบเสนอราคา → ใบแจ้งหนี้ → ออกใบกำกับภาษี (ให้เลขที่ ตัดสต็อก ลงบัญชี) |
 | POST | `/sales/docs/{id}/payments` · `/sales/payments/{id}/void` | `{amount, wht_amount, method, account_id}` ออกใบเสร็จ RC |
 | GET | `/sales/docs/{id}/print` · `/sales/summary` | A4 ต้นฉบับ + สำเนา |
+| POST | `/sales/docs/{invoice_id}/notes` | `{kind: credit\|debit, reason, doc_date, lines:[{product_id, description, qty, unit_price, return_stock}]}` ใบลดหนี้ CN / ใบเพิ่มหนี้ DN (ยกเลิกด้วย `/sales/docs/{id}/void`) |
+| GET | `/sales/docs/{id}/etax.xml` · `/sales/etax.zip?year=&month=` | e-Tax Invoice XML (ETDA ER3-2560) — ดู [ETAX.md](ETAX.md) |
 
 ### จัดซื้อ
 

@@ -228,7 +228,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// ZIP archive with "stored" (uncompressed) entries.
-fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in files {

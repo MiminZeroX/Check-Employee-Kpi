@@ -358,7 +358,7 @@ async fn trial_balance(State(st): State<AppState>, u: AuthUser, Query(q): Query<
 
 // ---------------------------------------------------------------- settings (company / lock date)
 
-const COMPANY_KEYS: [&str; 4] = ["company_tax_id", "company_address", "company_branch", "accounting_lock_date"];
+const COMPANY_KEYS: [&str; 5] = ["company_tax_id", "company_address", "company_branch", "company_email", "accounting_lock_date"];
 
 async fn get_settings(State(st): State<AppState>, u: AuthUser) -> AppResult<Json<Value>> {
     u.need_any(&["accounting.view", "accounting.manage", "sales.manage", "purchasing.manage", "payroll.manage"])?;
